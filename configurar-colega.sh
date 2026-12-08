@@ -30,9 +30,11 @@
 #   7. Limite de tempo por login: avisa 5 min antes e depois trava.
 #   8. Horário: às 22:30 o computador bloqueia para ele, e só libera
 #      sozinho às 06:00.
+#   9. Ele vê o tempo que já usou e quanto falta: num atalho "Tempo de uso"
+#      na área de trabalho dele e num aviso que aparece quando ele entra.
 #
 #   A ÚNICA COISA QUE TAMBÉM APARECE NA SUA CONTA:
-#   o bloqueio da página de CRIAR conta Google no Firefox/Chromium
+#   o bloqueio da página de CRIAR conta Google no Firefox/Chrome/Chromium
 #   (o navegador não permite regra diferente para cada usuário).
 #   Entrar no Gmail continua normal para os dois.
 #
@@ -110,6 +112,12 @@
 #
 #   systemctl list-timers 'colega-*'
 #       -> mostra os próximos horários de bloqueio e liberação.
+#
+#   tempo-colega
+#       -> mostra quanto tempo o colega já usou, quanto falta e a que
+#          horas o computador vai bloquear (não precisa de sudo).
+#          O colega também pode usar esse comando, ou clicar no atalho
+#          "Tempo de uso" na área de trabalho dele.
 #
 #   sudo bash configurar-colega.sh desfazer
 #       -> remove TODOS os bloqueios
@@ -249,7 +257,10 @@ UNIDADES="/etc/systemd/system"                     # onde ficam os serviços
 PORTA_FILTRO=5399                                  # porta do filtro local
 PAM_ARQ="/etc/pam.d/common-session"                # o que roda no login
 PAM_LINHA="session optional pam_exec.so /usr/local/sbin/colega-limite-inicio.sh"
-CHROMIUM_POLITICA="/etc/chromium/policies/managed/bloqueio-colega.json"
+CHROME_POLITICAS=(
+  /etc/chromium/policies/managed/bloqueio-colega.json      # Chromium
+  /etc/opt/chrome/policies/managed/bloqueio-colega.json    # Google Chrome
+)
 FF_POLITICAS=(
   /etc/firefox/policies/policies.json
   /etc/firefox-esr/policies/policies.json
@@ -277,6 +288,8 @@ SCRIPTS_AUX=(
   /usr/local/sbin/colega-destravar.sh /usr/local/sbin/colega-avisar.sh
   /usr/local/sbin/colega-checar-horario.sh /usr/local/sbin/liberar-colega
   /usr/local/sbin/colega-bloquear.sh
+  /usr/local/bin/tempo-colega /usr/local/bin/colega-sessao
+  /usr/share/applications/tempo-colega.desktop /etc/xdg/autostart/colega-tempo.desktop
 )
 
 # Coisas que a versão ANTIGA deste script fazia para o computador todo.
@@ -357,7 +370,7 @@ desfazer() {
       [ -f "$f.bak-colega" ] && mv "$f.bak-colega" "$f"
     fi
   done
-  rm -f "$CHROMIUM_POLITICA"
+  rm -f "${CHROME_POLITICAS[@]}"
 
   # Tira restos da primeira versão do script, se houver.
   limpar_versao_antiga
@@ -366,6 +379,10 @@ desfazer() {
   sed -i "\|colega-limite-inicio.sh|d" "$PAM_ARQ"
   id "$USUARIO" &>/dev/null && usermod -U "$USUARIO" >/dev/null 2>&1 || true
   rm -f "${SCRIPTS_AUX[@]}"
+  # Apaga o atalho "Tempo de uso" da área de trabalho do colega.
+  if id "$USUARIO" &>/dev/null; then
+    rm -f "$(getent passwd "$USUARIO" | cut -d: -f6)"/*/tempo-de-uso.desktop
+  fi
 
   echo "Pronto. Todos os bloqueios foram removidos."
   echo "O usuário '$USUARIO' continua existindo. Para apagar ele e os arquivos dele:"
@@ -387,7 +404,7 @@ fi
 #   - não mexe em arquivos do sistema (nem consegue desfazer os bloqueios);
 #   - qualquer ação de administrador pede a SUA senha.
 
-echo "== 1/5  Usuário do colega =="
+echo "== 1/6  Usuário do colega =="
 if id "$USUARIO" &>/dev/null; then
   echo "Usuário '$USUARIO' já existe, mantendo."
 else
@@ -442,7 +459,7 @@ HOME_COLEGA="$(getent passwd "$USUARIO" | cut -d: -f6)"
 #   Se o filtro parar por algum motivo, a internet do colega para de
 #   funcionar (em vez de ficar sem bloqueio). A sua continua normal.
 
-echo "== 2/5  Filtro de internet do colega =="
+echo "== 2/6  Filtro de internet do colega =="
 
 # Tira o bloqueio geral da primeira versão (se você já tinha rodado antes).
 limpar_versao_antiga
@@ -452,6 +469,10 @@ if ! command -v dnsmasq &>/dev/null || ! command -v nft &>/dev/null; then
   echo "Instalando programas necessários (dnsmasq e nftables)..."
   apt-get update -qq
   apt-get install -y -qq dnsmasq-base nftables
+fi
+# zenity mostra a janela do "Tempo de uso" (se não instalar, usa notificação).
+if ! command -v zenity &>/dev/null; then
+  apt-get install -y -qq zenity >/dev/null 2>&1 || true
 fi
 
 mkdir -p "$PASTA"
@@ -576,7 +597,7 @@ fi
 # continuam funcionando normalmente. Ele pode criar e editar arquivos,
 # documentos etc. sem problema.
 
-echo "== 3/5  Programas baixados =="
+echo "== 3/6  Programas baixados =="
 if [ "$BLOQUEAR_PROGRAMAS" = "sim" ]; then
   cat > "$UNIDADES/colega-noexec.service" <<EOF
 [Unit]
@@ -620,7 +641,7 @@ fi
 # Para conferir se o Firefox leu as regras, digite na barra de endereço:
 #     about:policies
 
-echo "== 4/5  Regras nos navegadores =="
+echo "== 4/6  Regras nos navegadores =="
 
 read -r -d '' FF_JSON <<'EOF' || true
 {
@@ -651,10 +672,11 @@ for f in "${FF_POLITICAS[@]}"; do
   printf '%s\n' "$FF_JSON" > "$f"
 done
 
-# Chromium (só se estiver instalado).
-if command -v chromium &>/dev/null || [ -d /etc/chromium ]; then
-  mkdir -p "$(dirname "$CHROMIUM_POLITICA")"
-  cat > "$CHROMIUM_POLITICA" <<'EOF'
+# Chromium e Google Chrome. As regras são gravadas mesmo que eles ainda
+# não estejam instalados: se você instalar depois, já vão estar valendo.
+for f in "${CHROME_POLITICAS[@]}"; do
+  mkdir -p "$(dirname "$f")"
+  cat > "$f" <<'EOF'
 {
   "DnsOverHttpsMode": "off",
   "URLBlocklist": [
@@ -664,7 +686,7 @@ if command -v chromium &>/dev/null || [ -d /etc/chromium ]; then
   ]
 }
 EOF
-fi
+done
 
 
 # =====================================================================
@@ -688,7 +710,7 @@ fi
 #   - Se o computador estiver desligado nesses horários, ele confere
 #     na hora que liga. Se ele tentar entrar de madrugada, é expulso.
 
-echo "== 5/5  Limite de tempo e horário =="
+echo "== 5/6  Limite de tempo e horário =="
 mkdir -p "$ESTADO"
 
 # ---- Trava a conta. Uso: colega-travar.sh <motivo> ----
@@ -761,6 +783,10 @@ cat > /usr/local/sbin/colega-limite-inicio.sh <<EOF
 [ -x /usr/local/sbin/colega-checar-horario.sh ] && /usr/local/sbin/colega-checar-horario.sh login
 [ $LIMITE_MIN -gt 0 ] || exit 0
 systemctl is-active --quiet colega-limite.timer && exit 0
+# Anota a hora em que o tempo começou a contar (usado pelo "tempo-colega").
+mkdir -p $ESTADO
+date +%s > $ESTADO/inicio-tempo
+chmod 644 $ESTADO/inicio-tempo
 systemd-run --quiet --collect --unit=colega-limite --on-active=${LIMITE_MIN}min \\
   --timer-property=AccuracySec=1s --timer-property=RemainAfterElapse=no \\
   /usr/local/sbin/colega-travar.sh tempo >/dev/null 2>&1 || true
@@ -777,6 +803,7 @@ cat > /usr/local/sbin/liberar-colega <<EOF
 #!/bin/bash
 if [ "\$(id -u)" -ne 0 ]; then echo "Use:  sudo liberar-colega"; exit 1; fi
 systemctl stop colega-limite.timer colega-aviso.timer 2>/dev/null || true
+rm -f $ESTADO/inicio-tempo
 /usr/local/sbin/colega-destravar.sh tempo
 /usr/local/sbin/colega-destravar.sh manual
 if [ -x /usr/local/sbin/colega-checar-horario.sh ] && /usr/local/sbin/colega-checar-horario.sh status; then
@@ -885,6 +912,165 @@ grep -qF "colega-limite-inicio.sh" "$PAM_ARQ" || echo "$PAM_LINHA" >> "$PAM_ARQ"
 
 
 # =====================================================================
+#   SEÇÃO 6 - VER O TEMPO RESTANTE (para você e para o colega)
+# =====================================================================
+# Cria 3 coisas:
+#
+#   a) O comando "tempo-colega": qualquer pessoa digita no terminal e vê
+#      o tempo usado, o tempo restante e a que horas o computador bloqueia.
+#      Você também pode usar na sua conta para acompanhar.
+#
+#   b) Um atalho "Tempo de uso" (com ícone de relógio) que abre uma
+#      janelinha com essas informações. Ele aparece no menu de aplicativos
+#      e na ÁREA DE TRABALHO do colega.
+#
+#   c) Um aviso automático: quando o colega entra, aparece uma notificação
+#      com o tempo restante. É nesse momento também que o atalho é colocado
+#      na área de trabalho dele (se ele apagar, volta no próximo login).
+#
+# Como o tempo é calculado: quando o colega faz login, o sistema anota a
+# hora em /var/lib/bloqueio-colega/inicio-tempo. O "tempo-colega" compara
+# essa hora com o relógio e com o horário de bloqueio (22:30).
+
+echo "== 6/6  Atalho do tempo restante =="
+
+# ---- a) O comando "tempo-colega" ----
+{
+  echo '#!/bin/bash'
+  echo "# Gerado por configurar-colega.sh"
+  echo "LIMITE=$LIMITE_MIN"
+  echo "HB=\"$HORARIO_BLOQUEIO\""
+  echo "HL=\"$HORARIO_LIBERACAO\""
+  echo "ESTADO=\"$ESTADO\""
+  echo "NOME=\"$USUARIO\""
+  cat <<'EOF'
+# Mostra o tempo de uso do colega.
+# Uso: tempo-colega            -> mostra no terminal
+#      tempo-colega --janela   -> mostra numa janela
+#      tempo-colega --aviso    -> mostra numa notificação
+
+# Transforma minutos em "1h 25min".
+fmt() {
+  local m=$1
+  if [ "$m" -ge 60 ] && [ $((m%60)) -eq 0 ]; then echo "$((m/60))h"
+  elif [ "$m" -ge 60 ]; then echo "$((m/60))h $((m%60))min"
+  else echo "${m}min"; fi
+}
+
+agora=$(date +%s)
+linhas=""
+bloqueio_ts=""   # data/hora (em segundos) do próximo bloqueio
+motivo=""
+
+# Limite de tempo por login
+if [ "$LIMITE" -gt 0 ]; then
+  if systemctl is-active --quiet colega-limite.timer && [ -r "$ESTADO/inicio-tempo" ]; then
+    inicio=$(cat "$ESTADO/inicio-tempo")
+    usado=$(( (agora - inicio) / 60 ))
+    resta=$(( LIMITE - usado )); [ "$resta" -lt 0 ] && resta=0
+    linhas+="Tempo usado: $(fmt "$usado") de $(fmt "$LIMITE")\n"
+    linhas+="Tempo restante: $(fmt "$resta")\n"
+    bloqueio_ts=$(( inicio + LIMITE * 60 )); motivo="fim do tempo de uso"
+  elif [ -e "$ESTADO/trava-tempo" ]; then
+    linhas+="O tempo de uso acabou. Peça para liberar a conta.\n"
+  else
+    linhas+="Limite por login: $(fmt "$LIMITE") (começa a contar no próximo login).\n"
+  fi
+fi
+
+# Horário de bloqueio
+if [ -n "$HB" ]; then
+  if [ -x /usr/local/sbin/colega-checar-horario.sh ] && /usr/local/sbin/colega-checar-horario.sh status; then
+    linhas+="Agora é horário bloqueado (libera às $HL).\n"
+  else
+    alvo=$(date -d "today $HB" +%s)
+    [ "$alvo" -le "$agora" ] && alvo=$(date -d "tomorrow $HB" +%s)
+    ate=$(( (alvo - agora) / 60 ))
+    linhas+="Horário limite: $HB (faltam $(fmt "$ate"))\n"
+    if [ -z "$bloqueio_ts" ] || [ "$alvo" -lt "$bloqueio_ts" ]; then
+      bloqueio_ts=$alvo; motivo="horário limite"
+    fi
+  fi
+fi
+
+if [ -n "$bloqueio_ts" ]; then
+  hora=$(date -d "@$bloqueio_ts" +%H:%M)
+  linhas+="\nO computador bloqueia às $hora ($motivo)."
+fi
+[ -n "$linhas" ] || linhas="Nenhum limite de tempo configurado."
+texto=$(printf "%b" "$linhas")
+
+case "${1:-}" in
+  --janela)
+    if command -v zenity >/dev/null 2>&1; then
+      zenity --info --title="Tempo de uso" --width=380 --text="$texto"
+    else
+      notify-send -u normal "Tempo de uso" "$texto"
+    fi ;;
+  --aviso)
+    notify-send -u normal "Tempo de uso" "$texto" 2>/dev/null || true ;;
+  *)
+    echo "== Tempo de uso ($NOME) =="
+    echo "$texto" ;;
+esac
+EOF
+} > /usr/local/bin/tempo-colega
+
+# ---- b) O atalho "Tempo de uso" (menu de aplicativos) ----
+cat > /usr/share/applications/tempo-colega.desktop <<'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Tempo de uso
+Comment=Mostra quanto tempo de uso ainda resta
+Exec=/usr/local/bin/tempo-colega --janela
+Icon=appointment-soon
+Terminal=false
+Categories=Utility;
+EOF
+
+# ---- c) Roda quando alguém entra: só faz algo na conta do colega ----
+{
+  echo '#!/bin/bash'
+  echo "# Gerado por configurar-colega.sh"
+  echo "NOME=\"$USUARIO\""
+  cat <<'EOF'
+# Coloca o atalho "Tempo de uso" na área de trabalho do colega e mostra
+# uma notificação com o tempo restante. Em outras contas, não faz nada.
+[ "$(id -un)" = "$NOME" ] || exit 0
+sleep 8   # espera a área de trabalho terminar de carregar
+
+# Descobre a pasta da área de trabalho ("Desktop" ou "Área de Trabalho").
+dir=$(xdg-user-dir DESKTOP 2>/dev/null)
+{ [ -n "$dir" ] && [ "$dir" != "$HOME" ]; } || dir="$HOME/Desktop"
+mkdir -p "$dir"
+
+# Copia o atalho e marca como confiável (para abrir sem perguntar).
+f="$dir/tempo-de-uso.desktop"
+cp /usr/share/applications/tempo-colega.desktop "$f"
+chmod +x "$f"
+gio set "$f" metadata::trusted true 2>/dev/null || true
+gio set "$f" metadata::xfce-exe-checksum "$(sha256sum "$f" | cut -d' ' -f1)" 2>/dev/null || true
+
+/usr/local/bin/tempo-colega --aviso
+EOF
+} > /usr/local/bin/colega-sessao
+
+cat > /etc/xdg/autostart/colega-tempo.desktop <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Tempo de uso (colega)
+Exec=/usr/local/bin/colega-sessao
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+EOF
+
+chmod 755 /usr/local/bin/tempo-colega /usr/local/bin/colega-sessao
+chmod 644 /usr/share/applications/tempo-colega.desktop /etc/xdg/autostart/colega-tempo.desktop
+echo "Atalho 'Tempo de uso' criado. Comando: tempo-colega"
+
+
+# =====================================================================
 #   FIM - RESUMO
 # =====================================================================
 echo
@@ -895,6 +1081,7 @@ echo " - Na conta dele: redes sociais, chats, sites adultos e criação de Gmail
 [ "$BLOQUEAR_PROGRAMAS" = "sim" ] && echo " - Programas baixados não rodam na conta dele"
 [ "$LIMITE_MIN" -gt 0 ] && echo " - Limite: $LIMITE_MIN min por login, aviso $AVISO_MIN min antes"
 [ -n "$HORARIO_BLOQUEIO" ] && echo " - Horário: bloqueia às $HORARIO_BLOQUEIO, libera às $HORARIO_LIBERACAO"
+echo " - Tempo restante: atalho 'Tempo de uso' na área de trabalho dele, ou o comando  tempo-colega"
 echo " - Na SUA conta continua tudo normal"
 echo " - Depois do limite de tempo, libere com:  sudo liberar-colega"
 echo " - Para desfazer tudo:                     sudo bash $0 desfazer"
